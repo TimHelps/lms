@@ -98,8 +98,8 @@ td.col-num {
   text-align: right;
 }
 
-th.col-elo,
-td.col-elo {
+th.col-rating,
+td.col-rating {
   width: 3rem;
   padding-right: 0.5rem;
   font-variant-numeric: tabular-nums;

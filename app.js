@@ -1,48 +1,56 @@
 const ESPN_SCOREBOARD =
   "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard";
+const ESPN_STANDINGS =
+  "https://site.api.espn.com/apis/v2/sports/soccer/eng.1/standings";
+const OPTA_POWER_RANKINGS =
+  "https://dataviz.theanalyst.com/opta-power-rankings/pr-reference.json";
 
 const FIXTURE_FETCH_DAYS = 8;
 
-const eloByAlias = new Map();
-
 function normalizeName(s) {
-  return s
+  return (s ?? "")
     .toLowerCase()
     .replace(/&/g, "and")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
 
-function registerEloTeam(team) {
-  for (const alias of team.aliases) {
-    eloByAlias.set(normalizeName(alias), team);
-  }
-  eloByAlias.set(normalizeName(team.name), team);
-}
-
-function lookupElo(displayName) {
-  const key = normalizeName(displayName);
-  if (eloByAlias.has(key)) return eloByAlias.get(key);
-
-  let best = null;
-  let bestLen = 0;
-  for (const [alias, team] of eloByAlias) {
-    if (alias.length < 4) continue;
-    const exact = key === alias;
-    const contained = key.includes(alias) || alias.includes(key);
-    if (!exact && !contained) continue;
-    const score = exact ? 1000 + alias.length : alias.length;
-    if (score > bestLen) {
-      bestLen = score;
-      best = team;
+/**
+ * Opta ranks ~14k clubs worldwide with no league field, so match by name.
+ * Where names clash (Liverpool vs Liverpool Montevideo, a club's women's
+ * side), the Premier League club is the highest rated, so keep the best.
+ */
+function buildOptaIndex(rows) {
+  const byName = new Map();
+  for (const row of rows) {
+    if (row.currentRating == null) continue;
+    for (const field of [
+      row.contestantName,
+      row.contestantShortName,
+      row.contestantClubName,
+    ]) {
+      const key = normalizeName(field);
+      if (!key) continue;
+      const prev = byName.get(key);
+      if (!prev || row.currentRating > prev.currentRating) {
+        byName.set(key, row);
+      }
     }
   }
-  return best;
+  return byName;
 }
 
-/** ClubElo / repo short name for ESPN display strings. */
-function shortTeamName(espnDisplayName) {
-  return lookupElo(espnDisplayName)?.name ?? espnDisplayName;
+function optaRatingFor(espnTeam, optaIndex) {
+  for (const field of [
+    espnTeam.displayName,
+    espnTeam.shortDisplayName,
+    espnTeam.name,
+    espnTeam.location,
+  ]) {
+    const row = optaIndex.get(normalizeName(field));
+    if (row) return row.currentRating;
+  }
+  return null;
 }
 
 function americanToDecimal(american) {
@@ -133,7 +141,7 @@ function pctColor(p) {
 
 function buildFixtureMap(events) {
   /** @type {Map<string, { opponent: string, kickoff: string, winOrDraw: number }>} */
-  const byEloSlug = new Map();
+  const byTeamId = new Map();
 
   const upcoming = events.filter((e) => {
     const state = e.competitions?.[0]?.status?.type?.state;
@@ -144,44 +152,42 @@ function buildFixtureMap(events) {
     const comp = event.competitions[0];
     const home = comp.competitors.find((c) => c.homeAway === "home");
     const away = comp.competitors.find((c) => c.homeAway === "away");
-    const homeName = home?.team?.displayName;
-    const awayName = away?.team?.displayName;
-    if (!homeName || !awayName) continue;
+    if (!home?.team || !away?.team) continue;
 
-    const kickoff = comp.startDate || event.date;
     const ml = getMoneylineClose(comp.odds?.[0]);
     const implied = ml
       ? impliedProbabilities(ml.home, ml.draw, ml.away)
       : null;
+    if (!implied) continue;
 
-    const homeElo = lookupElo(homeName);
-    const awayElo = lookupElo(awayName);
-
-    if (homeElo && implied) {
-      byEloSlug.set(homeElo.clubeloSlug, {
-        opponent: shortTeamName(awayName),
-        kickoff,
-        winOrDraw: implied.home + implied.draw,
-      });
-    }
-    if (awayElo && implied) {
-      byEloSlug.set(awayElo.clubeloSlug, {
-        opponent: shortTeamName(homeName),
-        kickoff,
-        winOrDraw: implied.away + implied.draw,
-      });
-    }
+    const kickoff = comp.startDate || event.date;
+    byTeamId.set(home.team.id, {
+      opponent: away.team.shortDisplayName || away.team.displayName,
+      kickoff,
+      winOrDraw: implied.home + implied.draw,
+    });
+    byTeamId.set(away.team.id, {
+      opponent: home.team.shortDisplayName || home.team.displayName,
+      kickoff,
+      winOrDraw: implied.away + implied.draw,
+    });
   }
 
-  return byEloSlug;
+  return byTeamId;
 }
 
-function renderTable(teams, fixtureBySlug, tbody) {
+function formatRating(rating) {
+  return rating == null ? "—" : rating.toFixed(1);
+}
+
+function renderTable(teams, fixtureByTeamId, tbody) {
   tbody.replaceChildren();
-  const sorted = [...teams.teams].sort((a, b) => b.elo - a.elo);
+  const sorted = [...teams].sort(
+    (a, b) => (b.rating ?? -Infinity) - (a.rating ?? -Infinity)
+  );
 
   sorted.forEach((team) => {
-    const fx = fixtureBySlug.get(team.clubeloSlug);
+    const fx = fixtureByTeamId.get(team.id);
     const tr = document.createElement("tr");
 
     let pctCell;
@@ -199,7 +205,7 @@ function renderTable(teams, fixtureBySlug, tbody) {
           </div>
         </td>`;
       tr.innerHTML = `
-        <td class="col-elo">${team.elo}</td>
+        <td class="col-rating">${formatRating(team.rating)}</td>
         <td class="team-cell">
           ${team.name}
           <span class="fixture-hint">${fixtureLabel} · ${formatKickoffShort(fx.kickoff)}</span>
@@ -208,7 +214,7 @@ function renderTable(teams, fixtureBySlug, tbody) {
       `;
     } else {
       tr.innerHTML = `
-        <td class="col-elo">${team.elo}</td>
+        <td class="col-rating">${formatRating(team.rating)}</td>
         <td class="team-cell">${team.name}</td>
         <td class="col-num col-pct muted-cell">—</td>
       `;
@@ -218,12 +224,27 @@ function renderTable(teams, fixtureBySlug, tbody) {
   });
 }
 
-async function loadElo() {
-  const res = await fetch("data/elo.json");
-  if (!res.ok) throw new Error(`Could not load data/elo.json (${res.status})`);
+async function fetchJson(url, what) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Could not load ${what} (${res.status})`);
+  return res;
+}
+
+async function loadTeams() {
+  const res = await fetchJson(ESPN_STANDINGS, "Premier League teams");
   const data = await res.json();
-  data.teams.forEach(registerEloTeam);
-  return data;
+  const entries = data.children?.[0]?.standings?.entries ?? [];
+  return entries.map((e) => e.team);
+}
+
+async function loadOpta() {
+  const res = await fetchJson(OPTA_POWER_RANKINGS, "Opta ratings");
+  const lastModified = res.headers.get("last-modified");
+  const rows = await res.json();
+  return {
+    index: buildOptaIndex(rows),
+    updated: lastModified ? new Date(lastModified) : null,
+  };
 }
 
 async function fetchScoreboardDay(yyyymmdd) {
@@ -274,10 +295,21 @@ async function main() {
   statusEl.textContent = "Loading…";
 
   try {
-    const [elo, events] = await Promise.all([loadElo(), loadFixtures()]);
-    const fixtureBySlug = buildFixtureMap(events);
-    metaEl.textContent = `Matchweek ${matchweekLabel()} · Elo last updated ${elo.updated}`;
-    renderTable(elo, fixtureBySlug, tbody);
+    const [espnTeams, opta, events] = await Promise.all([
+      loadTeams(),
+      loadOpta(),
+      loadFixtures(),
+    ]);
+    const teams = espnTeams.map((t) => ({
+      id: t.id,
+      name: t.shortDisplayName || t.displayName,
+      rating: optaRatingFor(t, opta.index),
+    }));
+    const updated = opta.updated
+      ? ` · Ratings updated ${opta.updated.toLocaleDateString(undefined, { day: "numeric", month: "short" })}`
+      : "";
+    metaEl.textContent = `Matchweek ${matchweekLabel()}${updated}`;
+    renderTable(teams, buildFixtureMap(events), tbody);
     statusEl.textContent = "";
   } catch (err) {
     statusEl.textContent = String(err);
