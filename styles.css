@@ -126,6 +126,43 @@ tbody tr:hover {
   background: var(--surface-hover);
 }
 
+/* Loading states */
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.skeleton {
+  display: inline-block;
+  height: 0.8em;
+  max-width: 100%;
+  border-radius: 4px;
+  background: var(--border);
+  vertical-align: middle;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.skeleton-row:hover {
+  background: none;
+}
+
+.ratings-stale td.col-rating {
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .ratings-stale td.col-rating {
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
 .team-cell {
   font-weight: 500;
 }

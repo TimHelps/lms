@@ -6,6 +6,8 @@ const OPTA_POWER_RANKINGS =
   "https://dataviz.theanalyst.com/opta-power-rankings/pr-reference.json";
 
 const FIXTURE_FETCH_DAYS = 8;
+const RATINGS_CACHE_KEY = "lms-opta-ratings-v1";
+const SKELETON_ROWS = 20;
 
 function normalizeName(s) {
   return (s ?? "")
@@ -224,6 +226,52 @@ function renderTable(teams, fixtureByTeamId, tbody) {
   });
 }
 
+function renderSkeleton(tbody) {
+  tbody.replaceChildren();
+  for (let i = 0; i < SKELETON_ROWS; i++) {
+    const tr = document.createElement("tr");
+    tr.className = "skeleton-row";
+    // Vary bar widths so the placeholder looks like a real list
+    const nameWidth = 45 + ((i * 37) % 40);
+    tr.innerHTML = `
+      <td class="col-rating"><span class="skeleton" style="width: 2rem"></span></td>
+      <td class="team-cell"><span class="skeleton" style="width: ${nameWidth}%"></span></td>
+      <td class="col-num col-pct"><span class="skeleton" style="width: 6rem"></span></td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+/** Saved ratings by ESPN team id, so repeat visits don't wait for Opta. */
+function readCachedRatings() {
+  try {
+    const raw = localStorage.getItem(RATINGS_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    return {
+      byTeamId: data.byTeamId ?? {},
+      updated: data.updated ? new Date(data.updated) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedRatings(byTeamId, updated) {
+  try {
+    localStorage.setItem(
+      RATINGS_CACHE_KEY,
+      JSON.stringify({ byTeamId, updated: updated?.toISOString() ?? null })
+    );
+  } catch {
+    // Storage full or disabled: just skip caching
+  }
+}
+
+function formatShortDate(date) {
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
 async function fetchJson(url, what) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Could not load ${what} (${res.status})`);
@@ -288,32 +336,79 @@ function matchweekLabel(now = new Date()) {
 async function main() {
   const metaEl = document.getElementById("page-meta");
   const statusEl = document.getElementById("status");
-  const tbody = document.querySelector("#lms-table tbody");
+  const table = document.getElementById("lms-table");
+  const tbody = table.querySelector("tbody");
+  const matchweek = `Matchweek ${matchweekLabel()}`;
 
-  metaEl.textContent = `Matchweek ${matchweekLabel()}`;
-
-  statusEl.textContent = "Loading…";
-
-  try {
-    const [espnTeams, opta, events] = await Promise.all([
-      loadTeams(),
-      loadOpta(),
-      loadFixtures(),
-    ]);
-    const teams = espnTeams.map((t) => ({
-      id: t.id,
-      name: t.shortDisplayName || t.displayName,
-      rating: optaRatingFor(t, opta.index),
-    }));
-    const updated = opta.updated
-      ? ` · Ratings updated ${opta.updated.toLocaleDateString(undefined, { day: "numeric", month: "short" })}`
-      : "";
-    metaEl.textContent = `Matchweek ${matchweekLabel()}${updated}`;
-    renderTable(teams, buildFixtureMap(events), tbody);
-    statusEl.textContent = "";
-  } catch (err) {
+  const setMeta = (suffix = "") => {
+    metaEl.textContent = suffix ? `${matchweek} · ${suffix}` : matchweek;
+  };
+  const showError = (err) => {
     statusEl.textContent = String(err);
     statusEl.classList.add("error");
+  };
+
+  setMeta();
+  renderSkeleton(tbody);
+  table.setAttribute("aria-busy", "true");
+
+  // Start the big Opta download straight away, alongside the ESPN calls
+  const optaPromise = loadOpta();
+  optaPromise.catch(() => {});
+
+  let espnTeams;
+  let fixtures;
+  try {
+    const [teams, events] = await Promise.all([loadTeams(), loadFixtures()]);
+    espnTeams = teams;
+    fixtures = buildFixtureMap(events);
+  } catch (err) {
+    table.setAttribute("aria-busy", "false");
+    tbody.replaceChildren();
+    showError(err);
+    return;
+  }
+
+  const render = (ratingFor) =>
+    renderTable(
+      espnTeams.map((t) => ({
+        id: t.id,
+        name: t.shortDisplayName || t.displayName,
+        rating: ratingFor(t),
+      })),
+      fixtures,
+      tbody
+    );
+
+  const cached = readCachedRatings();
+  const cachedDate = cached?.updated
+    ? `Ratings from ${formatShortDate(cached.updated)}`
+    : "Saved ratings";
+  if (cached) {
+    render((t) => cached.byTeamId[t.id] ?? null);
+    table.classList.add("ratings-stale");
+    setMeta(`${cachedDate} · updating…`);
+  }
+
+  try {
+    const opta = await optaPromise;
+    const byTeamId = {};
+    for (const t of espnTeams) byTeamId[t.id] = optaRatingFor(t, opta.index);
+    saveCachedRatings(byTeamId, opta.updated);
+    render((t) => byTeamId[t.id]);
+    setMeta(
+      opta.updated ? `Ratings updated ${formatShortDate(opta.updated)}` : ""
+    );
+  } catch (err) {
+    if (cached) {
+      setMeta(`${cachedDate} (couldn't refresh)`);
+    } else {
+      tbody.replaceChildren();
+      showError(err);
+    }
+  } finally {
+    table.classList.remove("ratings-stale");
+    table.setAttribute("aria-busy", "false");
   }
 }
 
